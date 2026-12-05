@@ -1,0 +1,17 @@
+[Unit]
+Description=vial-mt Adaptive MTProto Proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/vial-mt
+ExecStart=/opt/vial-mt/vial-mt -config /opt/vial-mt/config.json
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+
+[Install]
+WantedBy=multi-user.target

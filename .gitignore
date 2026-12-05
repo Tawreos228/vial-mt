@@ -1,0 +1,12 @@
+# Binaries & build artifacts
+/vial-mt
+/vial-mt-linux
+/vial-mt.exe
+*.exe
+/release/
+
+# Local secrets & runtime configs (NEVER commit real secrets!)
+config.json
+*.local.json
+proxy-secret
+proxy-multi.conf

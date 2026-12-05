@@ -1,0 +1,32 @@
+{
+  "listen_addr": "0.0.0.0:24444",
+  "public_host": "YOUR_VPS_PUBLIC_IP",
+  "public_port": 24444,
+  "stats_addr": "127.0.0.1:9445",
+  "tls_domain": "ubuntu.com",
+  "use_middle_proxy": true,
+  "direct_fallback": true,
+  "proxy_secret_path": "/etc/mtproxy/proxy-secret",
+  "proxy_config_path": "/etc/mtproxy/proxy-multi.conf",
+  "handshake_timeout_sec": 12,
+  "users": {
+    "main": "00112233445566778899aabbccddeeff"
+  },
+  "desync": {
+    "enabled": true,
+    "interface": "eth0",
+    "port": 24444,
+    "syn_queue_num": 243,
+    "out_queue_num": 244,
+    "default_strategy": "S5_COMBO_STEALTH",
+    "adaptive": true
+  },
+  "shaper": {
+    "enabled": true,
+    "clone_shadow_tls": true,
+    "startup_burst_bytes": 16384,
+    "min_record_bytes": 180,
+    "max_record_bytes": 1320,
+    "max_jitter_ms": 5
+  }
+}

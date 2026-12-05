@@ -1,0 +1,20 @@
+[Unit]
+Description=vial-mt Live Web Dashboard
+After=network-online.target vial-mt.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/vial-mt
+Environment=DASH_HOST=0.0.0.0
+Environment=DASH_PORT=9446
+Environment=DASH_KEY=CHANGE_ME_SECRET_KEY
+Environment=VIAL_STATS_URL=http://127.0.0.1:9445/stats
+Environment=VIAL_PROXY_PORT=24444
+ExecStart=/usr/bin/python3 /opt/vial-mt/deploy/dashboard.py
+Restart=on-failure
+RestartSec=3
+MemoryMax=64M
+CPUQuota=20%
+
+[Install]
+WantedBy=multi-user.target
