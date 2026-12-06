@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 )
 
@@ -14,8 +15,10 @@ type Config struct {
 	PublicHost       string            `json:"public_host"`
 	PublicPort       int               `json:"public_port"`
 	StatsAddr        string            `json:"stats_addr"`
+	StateFile        string            `json:"state_file,omitempty"`
 	TLSDomain        string            `json:"tls_domain"`
-	MaskTarget       string            `json:"mask_target"` // optional override host:port, defaults to tls_domain:443
+	TLSDomains       []string          `json:"tls_domains,omitempty"`
+	MaskTarget       string            `json:"mask_target,omitempty"` // optional override host:port for primary tls_domain
 	UseMiddleProxy   bool              `json:"use_middle_proxy"`
 	DirectFallback   bool              `json:"direct_fallback"`
 	ProxySecretPath  string            `json:"proxy_secret_path"`
@@ -34,15 +37,30 @@ type DesyncConfig struct {
 	OutQueueNum     uint16 `json:"out_queue_num"`
 	DefaultStrategy string `json:"default_strategy"`
 	Adaptive        bool   `json:"adaptive"`
+	StateFile       string `json:"state_file,omitempty"`
 }
 
 type ShaperConfig struct {
-	Enabled            bool `json:"enabled"`
-	CloneShadowTLS     bool `json:"clone_shadow_tls"`
-	StartupBurstBytes  int  `json:"startup_burst_bytes"`
-	MinRecordBytes     int  `json:"min_record_bytes"`
-	MaxRecordBytes     int  `json:"max_record_bytes"`
-	MaxJitterMillis    int  `json:"max_jitter_ms"`
+	Enabled           bool `json:"enabled"`
+	CloneShadowTLS    bool `json:"clone_shadow_tls"`
+	StartupBurstBytes int  `json:"startup_burst_bytes"`
+	MinRecordBytes    int  `json:"min_record_bytes"`
+	MaxRecordBytes    int  `json:"max_record_bytes"`
+	MaxJitterMillis   int  `json:"max_jitter_ms"`
+}
+
+type LinkEntry struct {
+	User   string `json:"user"`
+	Domain string `json:"domain"`
+	Link   string `json:"link"`
+}
+
+func GenerateSecretHex() (string, error) {
+	sec := make([]byte, 16)
+	if _, err := rand.Read(sec); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(sec), nil
 }
 
 func Load(path string) (*Config, error) {
@@ -54,6 +72,7 @@ func Load(path string) (*Config, error) {
 		ListenAddr:       "0.0.0.0:24444",
 		PublicPort:       24444,
 		StatsAddr:        "127.0.0.1:9445",
+		StateFile:        "adaptive_state.json",
 		TLSDomain:        "ubuntu.com",
 		UseMiddleProxy:   true,
 		DirectFallback:   true,
@@ -66,7 +85,7 @@ func Load(path string) (*Config, error) {
 			Port:            24444,
 			SynQueueNum:     243,
 			OutQueueNum:     244,
-			DefaultStrategy: "auto",
+			DefaultStrategy: "S5_COMBO_STEALTH",
 			Adaptive:        true,
 		},
 		Shaper: ShaperConfig{
@@ -75,22 +94,63 @@ func Load(path string) (*Config, error) {
 			StartupBurstBytes: 16384,
 			MinRecordBytes:    180,
 			MaxRecordBytes:    1320,
-			MaxJitterMillis:   6,
+			MaxJitterMillis:   5,
 		},
 	}
 	if err := json.Unmarshal(raw, cfg); err != nil {
 		return nil, err
 	}
-	cfg.TLSDomain = strings.ToLower(strings.TrimSpace(cfg.TLSDomain))
-	if cfg.MaskTarget == "" {
-		cfg.MaskTarget = cfg.TLSDomain + ":443"
+
+	domains := cfg.AllowedDomains()
+	cfg.TLSDomain = domains[0]
+	cfg.TLSDomains = domains
+
+	if cfg.Desync.StateFile != "" && cfg.StateFile == "adaptive_state.json" {
+		cfg.StateFile = cfg.Desync.StateFile
 	}
+
 	if len(cfg.Users) == 0 {
-		sec := make([]byte, 16)
-		_, _ = rand.Read(sec)
-		cfg.Users = map[string]string{"main": hex.EncodeToString(sec)}
+		secHex, _ := GenerateSecretHex()
+		cfg.Users = map[string]string{"main": secHex}
 	}
 	return cfg, nil
+}
+
+// AllowedDomains returns the normalized, deduplicated list of allowed FakeTLS SNI domains.
+func (c *Config) AllowedDomains() []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(d string) {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if d == "" {
+			return
+		}
+		if _, exists := seen[d]; !exists {
+			seen[d] = struct{}{}
+			out = append(out, d)
+		}
+	}
+	for _, d := range c.TLSDomains {
+		add(d)
+	}
+	add(c.TLSDomain)
+	if len(out) == 0 {
+		out = []string{"ubuntu.com"}
+	}
+	return out
+}
+
+// MaskTargetFor returns the TCP host:port to proxy unauthenticated probes for a given allowed domain.
+func (c *Config) MaskTargetFor(domain string) string {
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	primary := c.AllowedDomains()[0]
+	if domain == "" {
+		domain = primary
+	}
+	if domain == primary && strings.TrimSpace(c.MaskTarget) != "" {
+		return strings.TrimSpace(c.MaskTarget)
+	}
+	return domain + ":443"
 }
 
 func (c *Config) ParsedUsers() (map[string][16]byte, error) {
@@ -107,12 +167,43 @@ func (c *Config) ParsedUsers() (map[string][16]byte, error) {
 	return out, nil
 }
 
-func (c *Config) ProxyLinks() map[string]string {
-	links := make(map[string]string, len(c.Users))
-	domHex := hex.EncodeToString([]byte(c.TLSDomain))
-	for name, hexSec := range c.Users {
-		fullSecret := "ee" + strings.ToLower(strings.TrimSpace(hexSec)) + domHex
-		links[name] = fmt.Sprintf("tg://proxy?server=%s&port=%d&secret=%s", c.PublicHost, c.PublicPort, fullSecret)
+// AllProxyLinks returns deterministic user x domain tg://proxy links.
+func (c *Config) AllProxyLinks() []LinkEntry {
+	domains := c.AllowedDomains()
+	names := make([]string, 0, len(c.Users))
+	for name := range c.Users {
+		names = append(names, name)
 	}
-	return links
+	sort.Strings(names)
+
+	entries := make([]LinkEntry, 0, len(names)*len(domains))
+	for _, name := range names {
+		hexSec := strings.ToLower(strings.TrimSpace(c.Users[name]))
+		for _, dom := range domains {
+			domHex := hex.EncodeToString([]byte(dom))
+			fullSecret := "ee" + hexSec + domHex
+			link := fmt.Sprintf("tg://proxy?server=%s&port=%d&secret=%s", c.PublicHost, c.PublicPort, fullSecret)
+			entries = append(entries, LinkEntry{
+				User:   name,
+				Domain: dom,
+				Link:   link,
+			})
+		}
+	}
+	return entries
+}
+
+// ProxyLinks preserves single-map convenience (keyed by "user" if 1 domain, or "user@domain" if multiple).
+func (c *Config) ProxyLinks() map[string]string {
+	entries := c.AllProxyLinks()
+	multiDom := len(c.AllowedDomains()) > 1
+	out := make(map[string]string, len(entries))
+	for _, e := range entries {
+		k := e.User
+		if multiDom {
+			k = fmt.Sprintf("%s@%s", e.User, e.Domain)
+		}
+		out[k] = e.Link
+	}
+	return out
 }

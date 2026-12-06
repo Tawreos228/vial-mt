@@ -25,11 +25,20 @@ const (
 )
 
 var (
-	ErrNotFakeTLS   = errors.New("not a valid faketls client hello")
-	ErrReplay       = errors.New("replayed client random")
-	ErrBadTimestamp = errors.New("client timestamp out of window")
-	ErrBadAuth      = errors.New("client hmac mismatch")
+	ErrNotFakeTLS             = errors.New("not a valid faketls client hello")
+	ErrReplay                 = errors.New("replayed client random")
+	ErrBadTimestamp           = errors.New("client timestamp out of window")
+	ErrBadAuth                = errors.New("client hmac mismatch")
+	ErrEarlyEOF               = errors.New("client closed before sending hello")
+	ErrHelloIdleTimeout       = errors.New("idle timeout before first tls byte")
+	ErrClientHelloPartialDrop = errors.New("incomplete client hello (partial drop/timeout)")
+	ErrCCSTimeout             = errors.New("timeout or error waiting for client ChangeCipherSpec")
 )
+
+func isTimeoutErr(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
 
 // DomainGeometry stores cloned TLS 1.3 handshake geometry from the real domain.
 type DomainGeometry struct {
@@ -282,28 +291,36 @@ type ShaperOptions struct {
 }
 
 type HandshakeResult struct {
-	Username   string
-	Secret     [16]byte
-	SNI        string
-	RawHello   []byte
+	Username    string
+	Secret      [16]byte
+	SNI         string
+	RawHello    []byte
 	WrappedConn *Conn
 }
 
-// AcceptOrMask reads the initial TLS record. If it's a valid authenticated FakeTLS ClientHello,
-// it sends the ServerHello flight, consumes client's dummy ChangeCipherSpec, and returns a TLS-record Conn.
-// Otherwise it returns RawHello so the caller can transparently pipe to the masking target!
+// AcceptOrMask reads the initial TLS record. If it's a valid authenticated FakeTLS ClientHello
+// matching one of allowedDomains, it sends the ServerHello flight, consumes client's dummy
+// ChangeCipherSpec, and returns a TLS-record Conn.
+// Otherwise it returns RawHello (for active probe masking) or a classified handshake error.
 func AcceptOrMask(
 	rawConn net.Conn,
-	expectedDomain string,
+	allowedDomains map[string]*DomainGeometry,
 	users map[string][16]byte,
 	replay *ReplayCache,
-	geom *DomainGeometry,
 	shaper ShaperOptions,
 ) (*HandshakeResult, error) {
 	var hdr [5]byte
-	if _, err := io.ReadFull(rawConn, hdr[:]); err != nil {
-		return nil, err
+	nHdr, err := io.ReadFull(rawConn, hdr[:])
+	if err != nil {
+		if nHdr == 0 {
+			if isTimeoutErr(err) {
+				return nil, ErrHelloIdleTimeout
+			}
+			return nil, ErrEarlyEOF
+		}
+		return nil, fmt.Errorf("%w: %v", ErrClientHelloPartialDrop, err)
 	}
+
 	// Check TLS Handshake record header (0x16 0x03 0x01..0x03)
 	if hdr[0] != 0x16 || hdr[1] != 0x03 || hdr[2] < 0x01 || hdr[2] > 0x03 {
 		return &HandshakeResult{RawHello: hdr[:]}, ErrNotFakeTLS
@@ -319,12 +336,20 @@ func AcceptOrMask(
 	hello := make([]byte, 5+recLen)
 	copy(hello[:5], hdr[:])
 	if _, err := io.ReadFull(rawConn, hello[5:]); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrClientHelloPartialDrop, err)
 	}
 
 	sni, ok := extractSNI(hello)
-	if !ok || !strings.EqualFold(sni, expectedDomain) {
-		return &HandshakeResult{RawHello: hello, SNI: sni}, ErrNotFakeTLS
+	if !ok {
+		return &HandshakeResult{RawHello: hello}, ErrNotFakeTLS
+	}
+	normSNI := strings.ToLower(strings.TrimSpace(sni))
+	geom, allowed := allowedDomains[normSNI]
+	if !allowed {
+		return &HandshakeResult{RawHello: hello, SNI: normSNI}, ErrNotFakeTLS
+	}
+	if geom == nil {
+		geom = NewDefaultGeometry()
 	}
 
 	var clientRandom [32]byte
@@ -351,22 +376,22 @@ func AcceptOrMask(
 		}
 	}
 	if !found {
-		return &HandshakeResult{RawHello: hello, SNI: sni}, ErrBadAuth
+		return &HandshakeResult{RawHello: hello, SNI: normSNI}, ErrBadAuth
 	}
 
 	if replay.CheckAndAdd(clientRandom[:]) {
-		return &HandshakeResult{RawHello: hello, SNI: sni}, ErrReplay
+		return &HandshakeResult{RawHello: hello, SNI: normSNI}, ErrReplay
 	}
 
 	ts := int64(int32(binary.LittleEndian.Uint32(expectedRandom[28:32]) ^ binary.LittleEndian.Uint32(clientRandom[28:32])))
 	now := time.Now().Unix()
 	if ts > now+maxTimestampFuture || ts < now-maxTimestampPast {
-		return &HandshakeResult{RawHello: hello, SNI: sni}, ErrBadTimestamp
+		return &HandshakeResult{RawHello: hello, SNI: normSNI}, ErrBadTimestamp
 	}
 
 	cipherID, ok := pickCipherSuiteID(hello)
 	if !ok {
-		return &HandshakeResult{RawHello: hello, SNI: sni}, ErrNotFakeTLS
+		return &HandshakeResult{RawHello: hello, SNI: normSNI}, ErrNotFakeTLS
 	}
 
 	resp, err := buildServerHelloFlight(clientRandom[:], hello[44:76], cipherID, matchedSecret, geom)
@@ -378,14 +403,14 @@ func AcceptOrMask(
 	// pause briefly so NFQUEUE injects the desynced ServerHello before seq 128+ leaves the NIC,
 	// then flush the remaining CCS + FakeCert flight in <=1320B PMTU-safe chunks.
 	if _, err := rawConn.Write(resp[:127]); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrCCSTimeout, err)
 	}
 	time.Sleep(8 * time.Millisecond)
 	remFlight := resp[127:]
 	for len(remFlight) > 0 {
 		n := min(len(remFlight), 1320)
 		if _, err := rawConn.Write(remFlight[:n]); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %v", ErrCCSTimeout, err)
 		}
 		remFlight = remFlight[n:]
 	}
@@ -393,16 +418,16 @@ func AcceptOrMask(
 	// Read client's 6-byte dummy ChangeCipherSpec: 14 03 03 00 01 01
 	var ccs [6]byte
 	if _, err := io.ReadFull(rawConn, ccs[:]); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrCCSTimeout, err)
 	}
 	if !bytes.Equal(ccs[:], []byte{0x14, 0x03, 0x03, 0x00, 0x01, 0x01}) {
-		return nil, errors.New("bad client dummy ChangeCipherSpec")
+		return nil, fmt.Errorf("%w: bad client dummy ChangeCipherSpec", ErrCCSTimeout)
 	}
 
 	return &HandshakeResult{
 		Username:    matchedUser,
 		Secret:      matchedSecret,
-		SNI:         sni,
+		SNI:         normSNI,
 		WrappedConn: newTLSRecordConn(rawConn, shaper),
 	}, nil
 }

@@ -23,6 +23,12 @@ type IPv4TCPPacket struct {
 	Payload    []byte
 }
 
+type SegmentMods struct {
+	CorruptChecksum bool
+	AckDelta        int32 // signed offset applied to tmpl.Ack (RFC 5961 out-of-window ACK fooling)
+	TSValDelta      int32 // signed offset applied to TCP Timestamp TSval (RFC 7323 PAWS fooling)
+}
+
 const (
 	TCPFlagFIN = 0x01
 	TCPFlagSYN = 0x02
@@ -89,7 +95,36 @@ func (p *IPv4TCPPacket) IsServerHello() bool {
 		p.Payload[5] == 0x02
 }
 
-// BuildRawSegment crafts a raw IPv4+TCP packet preserving original TCP options (e.g. RFC 7323 Timestamps).
+// HasTCPTimestamp locates the RFC 7323 TCP Timestamp option (kind=8, len=10) inside opts.
+func HasTCPTimestamp(opts []byte) (tsVal uint32, tsEcr uint32, offset int, ok bool) {
+	i := 0
+	for i < len(opts) {
+		kind := opts[i]
+		if kind == 0 { // TCPOPT_EOL
+			break
+		}
+		if kind == 1 { // TCPOPT_NOP
+			i++
+			continue
+		}
+		if i+2 > len(opts) {
+			break
+		}
+		optLen := int(opts[i+1])
+		if optLen < 2 || i+optLen > len(opts) {
+			break
+		}
+		if kind == 8 && optLen == 10 {
+			tsVal = binary.BigEndian.Uint32(opts[i+2 : i+6])
+			tsEcr = binary.BigEndian.Uint32(opts[i+6 : i+10])
+			return tsVal, tsEcr, i, true
+		}
+		i += optLen
+	}
+	return 0, 0, -1, false
+}
+
+// BuildRawSegment crafts a raw IPv4+TCP packet preserving original TCP options.
 func BuildRawSegment(
 	tmpl *IPv4TCPPacket,
 	seq uint32,
@@ -98,6 +133,22 @@ func BuildRawSegment(
 	ipID uint16,
 	payload []byte,
 	corruptTCPChecksum bool,
+) []byte {
+	return BuildRawSegmentEx(tmpl, seq, flags, ttl, ipID, payload, SegmentMods{
+		CorruptChecksum: corruptTCPChecksum,
+	})
+}
+
+// BuildRawSegmentEx crafts a raw IPv4+TCP packet with optional RFC 7323 TSval / RFC 5961 ACK fooling
+// and recalculates valid IPv4 + TCP checksums (unless CorruptChecksum is requested).
+func BuildRawSegmentEx(
+	tmpl *IPv4TCPPacket,
+	seq uint32,
+	flags uint8,
+	ttl uint8,
+	ipID uint16,
+	payload []byte,
+	mods SegmentMods,
 ) []byte {
 	optLen := len(tmpl.TCPOptions)
 	// Pad options to 4-byte boundary if needed
@@ -122,10 +173,11 @@ func BuildRawSegment(
 
 	// TCP header
 	tcp := pkt[20:]
+	ack := uint32(int64(tmpl.Ack) + int64(mods.AckDelta))
 	binary.BigEndian.PutUint16(tcp[0:2], tmpl.SrcPort)
 	binary.BigEndian.PutUint16(tcp[2:4], tmpl.DstPort)
 	binary.BigEndian.PutUint32(tcp[4:8], seq)
-	binary.BigEndian.PutUint32(tcp[8:12], tmpl.Ack)
+	binary.BigEndian.PutUint32(tcp[8:12], ack)
 	tcp[12] = uint8((tcpHdrLen / 4) << 4)
 	tcp[13] = flags
 	binary.BigEndian.PutUint16(tcp[14:16], tmpl.Window)
@@ -134,11 +186,17 @@ func BuildRawSegment(
 		for i := len(tmpl.TCPOptions); i < optLen; i++ {
 			tcp[20+i] = 1 // TCPOPT_NOP
 		}
+		if mods.TSValDelta != 0 {
+			if tsVal, _, off, ok := HasTCPTimestamp(tcp[20 : 20+len(tmpl.TCPOptions)]); ok {
+				newTS := uint32(int64(tsVal) + int64(mods.TSValDelta))
+				binary.BigEndian.PutUint32(tcp[20+off+2:20+off+6], newTS)
+			}
+		}
 	}
 	copy(tcp[tcpHdrLen:], payload)
 
 	csum := tcpChecksum(tmpl.SrcIP, tmpl.DstIP, tcp)
-	if corruptTCPChecksum {
+	if mods.CorruptChecksum {
 		csum ^= 0xbeef
 		if csum == 0 {
 			csum = 0xdead

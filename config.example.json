@@ -3,7 +3,12 @@
   "public_host": "YOUR_VPS_PUBLIC_IP",
   "public_port": 24444,
   "stats_addr": "127.0.0.1:9445",
+  "state_file": "adaptive_state.json",
   "tls_domain": "ubuntu.com",
+  "tls_domains": [
+    "ubuntu.com",
+    "dl.google.com"
+  ],
   "use_middle_proxy": true,
   "direct_fallback": true,
   "proxy_secret_path": "/etc/mtproxy/proxy-secret",

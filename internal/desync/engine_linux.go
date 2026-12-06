@@ -20,7 +20,11 @@ import (
 	"vial-mt/internal/config"
 )
 
-const bypassMark = 0x40000000
+const (
+	bypassMark     = 0x40000000
+	pawsTSValDelta = -600000 // -600s in 1ms ticks: dropped silently by client PAWS (RFC 7323)
+	badAckDelta    = -66000  // out-of-window ACK offset: dropped by client TCP (RFC 5961)
+)
 
 // Benign TLS 1.3 ApplicationData decoy record (never FIN/RST so TCP state cannot be torn down)
 var fakeTLSAlertPayload = []byte{0x17, 0x03, 0x03, 0x00, 0x14, 'G', 'E', 'T', ' ', '/', ' ', 'H', 'T', 'T', 'P', '/', '1', '.', '1', '\r', '\n', '\r', '\n', 0x00, 0x00}
@@ -38,6 +42,9 @@ type Engine struct {
 	synCaptured      atomic.Int64
 	shIntercepted    atomic.Int64
 	decoysInjected   atomic.Int64
+	pawsDecoys       atomic.Int64
+	badAckDecoys     atomic.Int64
+	seqOvlHellos     atomic.Int64
 	segmentsInjected atomic.Int64
 }
 
@@ -147,6 +154,9 @@ func (e *Engine) Stats() map[string]any {
 		"syn_captured":         e.synCaptured.Load(),
 		"server_hellos_desync": e.shIntercepted.Load(),
 		"decoys_injected":      e.decoysInjected.Load(),
+		"paws_decoys":          e.pawsDecoys.Load(),
+		"badack_decoys":        e.badAckDecoys.Load(),
+		"seqovl_hellos":        e.seqOvlHellos.Load(),
 		"segments_injected":    e.segmentsInjected.Load(),
 	}
 }
@@ -217,7 +227,7 @@ func (e *Engine) sendRaw(dstIP [4]byte, dstPort uint16, rawPkt []byte) {
 
 func (e *Engine) injectServerHello(pkt *IPv4TCPPacket, strat adaptive.Strategy, hops int) {
 	splitAt := 2
-	if len(pkt.Payload) <= splitAt+4 {
+	if len(pkt.Payload) <= 12 {
 		seg := BuildRawSegment(pkt, pkt.Seq, pkt.Flags, 64, e.nextIPID(), pkt.Payload, false)
 		e.sendRaw(pkt.DstIP, pkt.DstPort, seg)
 		e.segmentsInjected.Add(1)
@@ -270,6 +280,53 @@ func (e *Engine) injectServerHello(pkt *IPv4TCPPacket, strat adaptive.Strategy, 
 		e.decoysInjected.Add(1)
 	}
 
+	sendBadAckDecoy := func() {
+		decoy := BuildRawSegmentEx(pkt, pkt.Seq, TCPFlagACK|TCPFlagPSH, 64, e.nextIPID(), fakeTLSAlertPayload, SegmentMods{
+			AckDelta: badAckDelta,
+		})
+		e.sendRaw(pkt.DstIP, pkt.DstPort, decoy)
+		e.decoysInjected.Add(1)
+		e.badAckDecoys.Add(1)
+	}
+
+	sendPAWSTSDecoy := func() {
+		if _, _, _, hasTS := HasTCPTimestamp(pkt.TCPOptions); !hasTS {
+			// Fallback to RFC 5961 out-of-window ACK fooling if client disabled TCP Timestamps
+			sendBadAckDecoy()
+			return
+		}
+		decoy := BuildRawSegmentEx(pkt, pkt.Seq, TCPFlagACK|TCPFlagPSH, 64, e.nextIPID(), fakeTLSAlertPayload, SegmentMods{
+			TSValDelta: pawsTSValDelta,
+		})
+		e.sendRaw(pkt.DstIP, pkt.DstPort, decoy)
+		e.decoysInjected.Add(1)
+		e.pawsDecoys.Add(1)
+	}
+
+	sendSeqOvlDisorder := func() {
+		// zapret2-style sequence overlap + disorder:
+		// 1) Send second segment FIRST starting at seq+2 (within window, > ISN) with 4 fake leading bytes
+		//    overlapping bytes [2..6] of ServerHello, followed by real bytes [6..end].
+		// 2) Send real bytes [0..6] at seq=pkt.Seq, advancing client RCV.NXT to seq+6 so client OS trims
+		//    the 4 overlapping fake bytes from the queued out-of-order segment and reassembles clean ServerHello!
+		const ovlSplit = 6
+		const ovlLen = 4
+		ovlPayload := make([]byte, ovlLen+len(pkt.Payload[ovlSplit:]))
+		copy(ovlPayload[:ovlLen], []byte{0x16, 0x03, 0x01, 0x00})
+		copy(ovlPayload[ovlLen:], pkt.Payload[ovlSplit:])
+
+		s2 := BuildRawSegment(pkt, pkt.Seq+uint32(ovlSplit-ovlLen), TCPFlagACK|TCPFlagPSH, 64, e.nextIPID(), ovlPayload, false)
+		e.sendRaw(pkt.DstIP, pkt.DstPort, s2)
+		e.segmentsInjected.Add(1)
+
+		time.Sleep(2 * time.Millisecond)
+
+		s1 := BuildRawSegment(pkt, pkt.Seq, TCPFlagACK, 64, e.nextIPID(), pkt.Payload[:ovlSplit], false)
+		e.sendRaw(pkt.DstIP, pkt.DstPort, s1)
+		e.segmentsInjected.Add(1)
+		e.seqOvlHellos.Add(1)
+	}
+
 	switch strat {
 	case adaptive.StrategySplit:
 		sendSplitInOrder()
@@ -286,6 +343,16 @@ func (e *Engine) injectServerHello(pkt *IPv4TCPPacket, strat adaptive.Strategy, 
 	case adaptive.StrategyComboStealth:
 		sendBadsumDecoy()
 		sendLowTTLDecoy()
+		time.Sleep(2 * time.Millisecond)
+		sendDisorder()
+	case adaptive.StrategyPAWSTSDecoy:
+		sendPAWSTSDecoy()
+		time.Sleep(2 * time.Millisecond)
+		sendDisorder()
+	case adaptive.StrategySeqOvlDisorder:
+		sendSeqOvlDisorder()
+	case adaptive.StrategyBadAckDecoy:
+		sendBadAckDecoy()
 		time.Sleep(2 * time.Millisecond)
 		sendDisorder()
 	default:

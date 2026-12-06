@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -15,7 +16,6 @@ import (
 	"vial-mt/internal/mtproto"
 )
 
-// TelemetryObserver will be implemented by Phase 4's Adaptive Controller & Phase 2's Desync Engine.
 type TelemetryObserver interface {
 	OnHandshakeFailure(clientAddr *net.TCPAddr, reason string)
 	OnSessionEstablished(clientAddr *net.TCPAddr, rawConn *net.TCPConn)
@@ -23,19 +23,35 @@ type TelemetryObserver interface {
 	SnapshotStats() any
 }
 
+type userMetrics struct {
+	activeConns  atomic.Int64
+	totalAuthOK  atomic.Int64
+	bytesUp      atomic.Int64
+	bytesDown    atomic.Int64
+	lastSeenNano atomic.Int64
+}
+
 type Server struct {
 	cfg      *config.Config
-	users    map[string][16]byte
 	replay   *faketls.ReplayCache
-	geom     *faketls.DomainGeometry
 	mePool   *mtproto.MiddleProxyPool
 	observer TelemetryObserver
+
+	stateMu       sync.RWMutex
+	users         map[string][16]byte
+	userStats     map[string]*userMetrics
+	activeByUser  map[string]map[net.Conn]struct{}
+	geoms         map[string]*faketls.DomainGeometry
+	maskTargets   map[string]string
+	primaryDomain string
+	domainsOrder  []string
 
 	activeConns     atomic.Int64
 	totalAccepted   atomic.Int64
 	totalAuthOK     atomic.Int64
 	totalMasked     atomic.Int64
 	totalHSTimeouts atomic.Int64
+	totalEarlyEOF   atomic.Int64
 	totalBytesUp    atomic.Int64
 	totalBytesDown  atomic.Int64
 }
@@ -45,14 +61,30 @@ func NewServer(cfg *config.Config, obs TelemetryObserver) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	geom := faketls.NewDefaultGeometry()
-	if cfg.Shaper.CloneShadowTLS {
-		if err := geom.ProbeDomainGeometry(cfg.TLSDomain, cfg.MaskTarget); err != nil {
-			log.Printf("[shadow-tls] probe %s warning (using fallback geometry): %v", cfg.MaskTarget, err)
-		} else {
-			rev, encLen := geom.Snapshot()
-			log.Printf("[shadow-tls] cloned TLS 1.3 geometry from %s (reversed_ext=%v, approx_cert_flight=%dB)", cfg.MaskTarget, rev, encLen)
+
+	domains := cfg.AllowedDomains()
+	geoms := make(map[string]*faketls.DomainGeometry, len(domains))
+	maskTargets := make(map[string]string, len(domains))
+	for _, dom := range domains {
+		target := cfg.MaskTargetFor(dom)
+		maskTargets[dom] = target
+		g := faketls.NewDefaultGeometry()
+		if cfg.Shaper.CloneShadowTLS {
+			if err := g.ProbeDomainGeometry(dom, target); err != nil {
+				log.Printf("[shadow-tls] probe %s (%s) warning (using fallback geometry): %v", dom, target, err)
+			} else {
+				rev, encLen := g.Snapshot()
+				log.Printf("[shadow-tls] cloned TLS 1.3 geometry from %s (%s: reversed_ext=%v, approx_cert_flight=%dB)", dom, target, rev, encLen)
+			}
 		}
+		geoms[dom] = g
+	}
+
+	uStats := make(map[string]*userMetrics, len(users))
+	activeMap := make(map[string]map[net.Conn]struct{}, len(users))
+	for uname := range users {
+		uStats[uname] = &userMetrics{}
+		activeMap[uname] = make(map[net.Conn]struct{})
 	}
 
 	var mePool *mtproto.MiddleProxyPool
@@ -67,34 +99,216 @@ func NewServer(cfg *config.Config, obs TelemetryObserver) (*Server, error) {
 	}
 
 	return &Server{
-		cfg:      cfg,
-		users:    users,
-		replay:   faketls.NewReplayCache(),
-		geom:     geom,
-		mePool:   mePool,
-		observer: obs,
+		cfg:           cfg,
+		replay:        faketls.NewReplayCache(),
+		mePool:        mePool,
+		observer:      obs,
+		users:         users,
+		userStats:     uStats,
+		activeByUser:  activeMap,
+		geoms:         geoms,
+		maskTargets:   maskTargets,
+		primaryDomain: domains[0],
+		domainsOrder:  domains,
 	}, nil
 }
 
+// ReloadConfig hot-reloads users and tls_domains from disk on SIGHUP without restarting the listener.
+// Any user removed or rotated has their active TCP sessions immediately closed while unchanged users stay connected.
+func (s *Server) ReloadConfig(cfgPath string) (added, updated, removed, kicked int, links []config.LinkEntry, err error) {
+	newCfg, err := config.Load(cfgPath)
+	if err != nil {
+		return 0, 0, 0, 0, nil, err
+	}
+	newUsers, err := newCfg.ParsedUsers()
+	if err != nil {
+		return 0, 0, 0, 0, nil, err
+	}
+	newDomains := newCfg.AllowedDomains()
+
+	// Pre-probe any newly added TLS domains outside the write lock
+	s.stateMu.RLock()
+	existingGeoms := make(map[string]*faketls.DomainGeometry, len(s.geoms))
+	for k, v := range s.geoms {
+		existingGeoms[k] = v
+	}
+	s.stateMu.RUnlock()
+
+	nextGeoms := make(map[string]*faketls.DomainGeometry, len(newDomains))
+	nextMaskTargets := make(map[string]string, len(newDomains))
+	for _, dom := range newDomains {
+		target := newCfg.MaskTargetFor(dom)
+		nextMaskTargets[dom] = target
+		if g, ok := existingGeoms[dom]; ok {
+			nextGeoms[dom] = g
+			continue
+		}
+		g := faketls.NewDefaultGeometry()
+		if newCfg.Shaper.CloneShadowTLS {
+			if perr := g.ProbeDomainGeometry(dom, target); perr != nil {
+				log.Printf("[shadow-tls] hot-reload probe %s (%s) warning: %v", dom, target, perr)
+			} else {
+				rev, encLen := g.Snapshot()
+				log.Printf("[shadow-tls] hot-reload cloned TLS 1.3 geometry from %s (reversed_ext=%v, approx_cert_flight=%dB)", dom, rev, encLen)
+			}
+		}
+		nextGeoms[dom] = g
+	}
+
+	var toClose []net.Conn
+
+	s.stateMu.Lock()
+	for uname, oldSec := range s.users {
+		newSec, stillExists := newUsers[uname]
+		if !stillExists {
+			removed++
+			for c := range s.activeByUser[uname] {
+				toClose = append(toClose, c)
+			}
+			delete(s.activeByUser, uname)
+			delete(s.userStats, uname)
+		} else if newSec != oldSec {
+			updated++
+			for c := range s.activeByUser[uname] {
+				toClose = append(toClose, c)
+			}
+			s.activeByUser[uname] = make(map[net.Conn]struct{})
+		}
+	}
+	for uname := range newUsers {
+		if _, existed := s.users[uname]; !existed {
+			added++
+			s.userStats[uname] = &userMetrics{}
+			s.activeByUser[uname] = make(map[net.Conn]struct{})
+		}
+	}
+	s.users = newUsers
+	s.geoms = nextGeoms
+	s.maskTargets = nextMaskTargets
+	s.primaryDomain = newDomains[0]
+	s.domainsOrder = newDomains
+	s.stateMu.Unlock()
+
+	for _, c := range toClose {
+		_ = c.Close()
+		kicked++
+	}
+	return added, updated, removed, kicked, newCfg.AllProxyLinks(), nil
+}
+
+func (s *Server) snapshotAuthConfig() (users map[string][16]byte, geoms map[string]*faketls.DomainGeometry, maskTargets map[string]string, primaryDomain string) {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+
+	users = make(map[string][16]byte, len(s.users))
+	for k, v := range s.users {
+		users[k] = v
+	}
+	geoms = make(map[string]*faketls.DomainGeometry, len(s.geoms))
+	for k, v := range s.geoms {
+		geoms[k] = v
+	}
+	maskTargets = make(map[string]string, len(s.maskTargets))
+	for k, v := range s.maskTargets {
+		maskTargets[k] = v
+	}
+	return users, geoms, maskTargets, s.primaryDomain
+}
+
+func (s *Server) registerUserSession(username string, expectedSec [16]byte, rawConn net.Conn) (*userMetrics, bool) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
+	curSec, ok := s.users[username]
+	if !ok || curSec != expectedSec {
+		return nil, false
+	}
+	um := s.userStats[username]
+	if um == nil {
+		um = &userMetrics{}
+		s.userStats[username] = um
+	}
+	if s.activeByUser[username] == nil {
+		s.activeByUser[username] = make(map[net.Conn]struct{})
+	}
+	s.activeByUser[username][rawConn] = struct{}{}
+	um.activeConns.Add(1)
+	um.totalAuthOK.Add(1)
+	um.lastSeenNano.Store(time.Now().UnixNano())
+	return um, true
+}
+
+func (s *Server) unregisterUserSession(username string, um *userMetrics, rawConn net.Conn, sent, recv int64) {
+	if um != nil {
+		um.activeConns.Add(-1)
+		um.bytesDown.Add(sent)
+		um.bytesUp.Add(recv)
+		um.lastSeenNano.Store(time.Now().UnixNano())
+	}
+	s.stateMu.Lock()
+	if conns, ok := s.activeByUser[username]; ok {
+		delete(conns, rawConn)
+	}
+	s.stateMu.Unlock()
+}
+
 func (s *Server) StatsHandler(w http.ResponseWriter, r *http.Request) {
-	rev, encLen := s.geom.Snapshot()
+	s.stateMu.RLock()
+	primaryDom := s.primaryDomain
+	domains := append([]string(nil), s.domainsOrder...)
+	primaryGeom := s.geoms[primaryDom]
+	geomMap := make(map[string]any, len(s.geoms))
+	for dom, g := range s.geoms {
+		rev, enc := g.Snapshot()
+		geomMap[dom] = map[string]any{
+			"reversed_extensions": rev,
+			"approx_flight_bytes": enc,
+		}
+	}
+	usersSnap := make(map[string]any, len(s.userStats))
+	for uname, um := range s.userStats {
+		var lastSeen string
+		if ns := um.lastSeenNano.Load(); ns > 0 {
+			lastSeen = time.Unix(0, ns).Format(time.RFC3339)
+		}
+		usersSnap[uname] = map[string]any{
+			"active_connections": um.activeConns.Load(),
+			"total_auth_ok":      um.totalAuthOK.Load(),
+			"bytes_up":           um.bytesUp.Load(),
+			"bytes_down":         um.bytesDown.Load(),
+			"last_seen":          lastSeen,
+		}
+	}
+	s.stateMu.RUnlock()
+
+	var rev bool
+	var encLen int
+	if primaryGeom != nil {
+		rev, encLen = primaryGeom.Snapshot()
+	}
+
 	var adaptiveStats any
 	if s.observer != nil {
 		adaptiveStats = s.observer.SnapshotStats()
 	}
+
 	resp := map[string]any{
 		"active_connections": s.activeConns.Load(),
 		"total_accepted":     s.totalAccepted.Load(),
 		"total_auth_ok":      s.totalAuthOK.Load(),
 		"total_masked":       s.totalMasked.Load(),
 		"total_hs_timeouts":  s.totalHSTimeouts.Load(),
+		"total_early_eof":    s.totalEarlyEOF.Load(),
 		"bytes_up":           s.totalBytesUp.Load(),
 		"bytes_down":         s.totalBytesDown.Load(),
-		"tls_domain":         s.cfg.TLSDomain,
+		"tls_domain":         primaryDom,
+		"tls_domains":        domains,
 		"shadow_geometry": map[string]any{
 			"reversed_extensions": rev,
 			"approx_flight_bytes": encLen,
+			"domains":             geomMap,
 		},
+		"users":    usersSnap,
 		"adaptive": adaptiveStats,
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -138,20 +352,45 @@ func (s *Server) handleConn(rawConn net.Conn) {
 		MaxJitterMillis:   s.cfg.Shaper.MaxJitterMillis,
 	}
 
-	hsRes, err := faketls.AcceptOrMask(rawConn, s.cfg.TLSDomain, s.users, s.replay, s.geom, shaper)
+	users, geoms, maskTargets, primaryDom := s.snapshotAuthConfig()
+
+	hsRes, err := faketls.AcceptOrMask(rawConn, geoms, users, s.replay, shaper)
 	if err != nil {
 		_ = rawConn.SetDeadline(time.Time{})
 		if hsRes != nil && len(hsRes.RawHello) > 0 {
+			target := maskTargets[primaryDom]
+			if t, ok := maskTargets[hsRes.SNI]; ok {
+				target = t
+			}
 			maskedN := s.totalMasked.Add(1)
 			if maskedN <= 20 || maskedN%50 == 0 {
-				log.Printf("[mask] %v -> %s (err=%v, sni=%q, len=%d)", clientAddr, s.cfg.MaskTarget, err, hsRes.SNI, len(hsRes.RawHello))
+				log.Printf("[mask] %v -> %s (err=%v, sni=%q, len=%d)", clientAddr, target, err, hsRes.SNI, len(hsRes.RawHello))
 			}
-			faketls.PipeToMaskTarget(rawConn, hsRes.RawHello, s.cfg.MaskTarget)
+			faketls.PipeToMaskTarget(rawConn, hsRes.RawHello, target)
 			return
 		}
+
+		if errors.Is(err, faketls.ErrEarlyEOF) {
+			s.totalEarlyEOF.Add(1)
+			if s.observer != nil && clientAddr != nil {
+				s.observer.OnHandshakeFailure(clientAddr, "client_early_eof")
+			}
+			_ = rawConn.Close()
+			return
+		}
+
 		s.totalHSTimeouts.Add(1)
+		reason := "ccs_timeout"
+		switch {
+		case errors.Is(err, faketls.ErrHelloIdleTimeout):
+			reason = "hello_idle_timeout"
+		case errors.Is(err, faketls.ErrClientHelloPartialDrop):
+			reason = "client_hello_partial_drop"
+		case errors.Is(err, faketls.ErrCCSTimeout):
+			reason = "ccs_timeout"
+		}
 		if s.observer != nil && clientAddr != nil {
-			s.observer.OnHandshakeFailure(clientAddr, "faketls_hs_timeout")
+			s.observer.OnHandshakeFailure(clientAddr, reason)
 		}
 		_ = rawConn.Close()
 		return
@@ -167,6 +406,13 @@ func (s *Server) handleConn(rawConn net.Conn) {
 		return
 	}
 
+	um, ok := s.registerUserSession(hsRes.Username, hsRes.Secret, rawConn)
+	if !ok {
+		// User was revoked concurrently during handshake
+		_ = rawConn.Close()
+		return
+	}
+
 	_ = rawConn.SetDeadline(time.Time{})
 	s.totalAuthOK.Add(1)
 	startTime := time.Now()
@@ -177,6 +423,7 @@ func (s *Server) handleConn(rawConn net.Conn) {
 		sent, recv := hsRes.WrappedConn.BytesTransferred()
 		s.totalBytesDown.Add(sent)
 		s.totalBytesUp.Add(recv)
+		s.unregisterUserSession(hsRes.Username, um, rawConn, sent, recv)
 		if s.observer != nil && clientAddr != nil {
 			s.observer.OnSessionClosed(clientAddr, tcpConn, sent, recv, time.Since(startTime))
 		}

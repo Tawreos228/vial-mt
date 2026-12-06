@@ -438,10 +438,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="kpi-sub" id="kDecoys">Decoys: - • Segments: -</div>
     </div>
     <div class="card">
-      <div class="kpi-label">Shadow TLS Домен</div>
-      <div class="kpi-val mono" style="font-size:20px" id="kDomain">-</div>
+      <div class="kpi-label">Shadow TLS Домены</div>
+      <div class="kpi-val mono" style="font-size:18px" id="kDomain">-</div>
       <div class="kpi-sub" id="kGeom">Flight: - • Reversed: -</div>
     </div>
+  </div>
+
+  <div class="section" id="usersSection" style="display:none">
+    <h2><span>Пользователи (ключи)</span><span class="badge b-green" id="userCount">0</span></h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Пользователь</th><th>Активные сокеты</th><th>Авторизаций (Auth OK)</th><th>Скачано (Down)</th><th>Отправлено (Up)</th><th>Последняя активность</th>
+        </tr>
+      </thead>
+      <tbody id="userBody"></tbody>
+    </table>
   </div>
 
   <div class="section">
@@ -563,13 +575,37 @@ function render(d) {
   document.getElementById("kUp").textContent = "Up: " + fmtBytes(st.bytes_up || 0);
 
   document.getElementById("kTimeouts").textContent = st.total_hs_timeouts ?? 0;
-  document.getElementById("kMasked").textContent = `Masked probes: ${st.total_masked ?? 0}`;
+  document.getElementById("kMasked").textContent = `Masked: ${st.total_masked ?? 0} • Early EOF: ${st.total_early_eof ?? 0}`;
 
   document.getElementById("kDesync").textContent = l4.server_hellos_desync ?? 0;
-  document.getElementById("kDecoys").textContent = `Decoys: ${l4.decoys_injected ?? 0} • Segs: ${l4.segments_injected ?? 0}`;
+  document.getElementById("kDecoys").textContent = `Decoys: ${l4.decoys_injected ?? 0} (PAWS ${l4.paws_decoys ?? 0}, ACK ${l4.badack_decoys ?? 0}) • SeqOvl: ${l4.seqovl_hellos ?? 0}`;
 
-  document.getElementById("kDomain").textContent = st.tls_domain || "-";
+  const domList = Array.isArray(st.tls_domains) && st.tls_domains.length ? st.tls_domains.join(", ") : (st.tls_domain || "-");
+  document.getElementById("kDomain").textContent = domList;
   document.getElementById("kGeom").textContent = `Flight: ${geom.approx_flight_bytes || 0}B • RevExt: ${geom.reversed_extensions}`;
+
+  // Per-user stats (v2)
+  const usersObj = st.users || null;
+  const uSec = document.getElementById("usersSection");
+  if (usersObj && Object.keys(usersObj).length > 0) {
+    uSec.style.display = "";
+    const entries = Object.entries(usersObj).sort((a, b) => (b[1].active_connections || 0) - (a[1].active_connections || 0));
+    document.getElementById("userCount").textContent = entries.length;
+    document.getElementById("userBody").innerHTML = entries.map(([uname, u]) => {
+      const act = u.active_connections || 0;
+      const seen = (u.last_seen || "-").replace("T", " ").slice(0, 19);
+      return `<tr>
+        <td class="mono"><b>${esc(uname)}</b></td>
+        <td><span class="badge ${act > 0 ? "b-green" : ""}">${act}</span></td>
+        <td class="mono">${u.total_auth_ok || 0}</td>
+        <td class="mono">${fmtBytes(u.bytes_down || 0)}</td>
+        <td class="mono">${fmtBytes(u.bytes_up || 0)}</td>
+        <td class="mono">${esc(seen)}</td>
+      </tr>`;
+    }).join("");
+  } else {
+    uSec.style.display = "none";
+  }
 
   // Active connections (grouped by IP by default)
   const conns = d.connections || [];
@@ -687,13 +723,17 @@ function render(d) {
   }
 
 const REASON_RU = {
-  "faketls_hs_timeout": { short: "таймаут TLS-рукопожатия", desc: "Клиент не завершил TLS-рукопожатие (часто сам Telegram закрыл запасной сокет, либо ТСПУ порезал старт)" },
+  "faketls_hs_timeout": { short: "таймаут TLS-рукопожатия", desc: "Клиент не завершил TLS-рукопожатие" },
+  "client_hello_partial_drop": { short: "обрыв ClientHello (ТСПУ)", desc: "Начало ClientHello пришло, но хвост порезан на пути к серверу" },
+  "ccs_timeout": { short: "не дошёл ответ на ServerHello", desc: "Сервер отправил ServerHello, но клиент не подтвердил рукопожатие — автопилот меняет стратегию" },
+  "hello_idle_timeout": { short: "пустой коннект (сканер)", desc: "Открыт TCP-сокет без отправки данных (игнорируется автопилотом)" },
+  "client_early_eof": { short: "отмена запасного сокета", desc: "Клиент сам закрыл резервный сокет до начала TLS (игнорируется автопилотом)" },
   "tcp_info_unacked_stall": { short: "зависание пакетов (ТСПУ)", desc: "Пакеты перестали подтверждаться после подключения — автопилот сменил стратегию обхода" },
   "post_hs_retransmit_stall": { short: "потери/ретрансмиты", desc: "Много повторных отправок после рукопожатия (плохая связь или ТСПУ тормозит поток)" },
   "obfuscated2_hs_timeout": { short: "таймаут MTProto", desc: "TLS прошёл, но заголовок MTProto не пришёл (обрыв связи у клиента)" },
-  "client hmac mismatch": { short: "неверный секрет", desc: "Кто-то подключился с неправильным секретом — отправлен на настоящий ubuntu.com" },
-  "not a valid faketls client hello": { short: "сканер / не Telegram", desc: "Обычный браузер или бот — прозрачно перенаправлен на настоящий ubuntu.com" },
-  "replayed client random": { short: "replay-атака", desc: "Повторная проба ТСПУ/сканера — отклонена и отправлена на ubuntu.com" },
+  "client hmac mismatch": { short: "неверный секрет", desc: "Кто-то подключился с неправильным секретом — отправлен на настоящий домен маскировки" },
+  "not a valid faketls client hello": { short: "сканер / не Telegram", desc: "Обычный браузер или бот — прозрачно перенаправлен на настоящий домен маскировки" },
+  "replayed client random": { short: "replay-атака", desc: "Повторная проба ТСПУ/сканера — отклонена и отправлена на домен маскировки" },
   "client timestamp out of window": { short: "сбито время", desc: "У клиента сильно сбиты часы на устройстве (> 2 мин)" }
 };
 
@@ -702,9 +742,11 @@ function explainEvent(ev) {
     return REASON_RU[ev.reason].desc;
   }
   const m = ev.msg || "";
+  if (m.includes("SIGHUP reload OK")) return "Горячая перезагрузка конфига выполнена без остановки прокси";
+  if (m.includes("restored") && m.includes("subnet profiles")) return "Восстановлены сохранённые профили стратегий /24 с диска";
   if (m.includes("listening on")) return "Прокси успешно запущен и слушает входящие подключения";
   if (m.includes("L4 NFQUEUE engine active")) return "Встроенный движок обхода DPI (NFQUEUE) активирован";
-  if (m.includes("cloned TLS 1.3 geometry")) return "Скопирована реальная геометрия TLS 1.3 с ubuntu.com для маскировки";
+  if (m.includes("cloned TLS 1.3 geometry")) return "Скопирована реальная геометрия TLS 1.3 с домена маскировки";
   if (m.includes("MiddleProxy pool initialized")) return "Подключён официальный пул Telegram MiddleProxy";
   if (m.includes("ME DC") && m.includes("falling back")) return "Временный сбой MiddleProxy — трафик автоматически пущен напрямую в дата-центр Telegram";
   if (m.includes("Direct DC") && m.includes("failed")) return "Не удалось достучаться до дата-центра Telegram (временный сетевой сбой)";

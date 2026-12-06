@@ -5,8 +5,10 @@
 *.exe
 /release/
 
-# Local secrets & runtime configs (NEVER commit real secrets!)
+# Local secrets & runtime state (NEVER commit real secrets!)
 config.json
 *.local.json
+adaptive_state.json
+*.tmp
 proxy-secret
 proxy-multi.conf
