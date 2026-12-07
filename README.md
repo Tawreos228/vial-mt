@@ -29,7 +29,11 @@ MTProto-прокси для Telegram на Go со встроенным серв�
 curl -fsSL https://raw.githubusercontent.com/Tawreos228/vial-mt/main/deploy/install.sh | bash
 ```
 
-Скрипт сам определит архитектуру (`amd64`/`arm64`), внешний IP и сетевой интерфейс, скачает последний релиз, сгенерирует секрет в `/opt/vial-mt/config.json`, настроит UFW + systemd и выведет готовые `tg://proxy?...` ссылки.
+Скрипт сам определит архитектуру (`amd64`/`arm64`), внешний IP и сетевой интерфейс, скачает последний релиз, сгенерирует секрет в `/opt/vial-mt/config.json`, настроит UFW + systemd и выведет готовые `tg://proxy?...` ссылки. Если у вас есть свой домен (привязанный A-записью к серверу), можно сразу передать его — ссылки сгенерируются на домен, и при смене IP их не придётся передобавлять в Telegram:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Tawreos228/vial-mt/main/deploy/install.sh | VIAL_DOMAIN=proxy.example.com bash
+```
 
 ## Ручная установка
 
@@ -63,15 +67,19 @@ systemctl enable --now vial-mt
 
 На мобильных операторах (особенно МегаФон) ТСПУ периодически режет входящие многопакетные `ClientHello` на высоких портах (`24444` и т.п.), при этом стандартный порт `443` не трогает. Ставить `vial-mt` *позади* `nginx stream` нельзя — тогда `nginx` сам отправляет в интернет обычный `ServerHello` без нашего L4-десинка, и ТСПУ его режет.
 
-Вместо этого `vial-mt` умеет сам стоять на `0.0.0.0:443` и прозрачно прокидывать трафик ваших сайтов в локальный `nginx`:
+Вместо этого `vial-mt` умеет сам стоять на `0.0.0.0:443` и одновременно:
+- отдавать ваш настоящий сайт (`127.0.0.1:8443`) обычным браузерам и проверкам ТСПУ;
+- принимать MTProto-подключения по **вашему же домену в `SNI`** (настоящая маскировка: DNS домена честно указывает на этот IP, а геометрия TLS 1.3 клонируется прямо с вашего `nginx`!).
 
 ```json
 {
   "listen_addr": "0.0.0.0:443",
+  "public_host": "example.com",
   "public_port": 443,
-  "tls_domains": ["ubuntu.com", "dl.google.com", "yandex.ru"],
+  "tls_domain": "example.com",
+  "mask_target": "127.0.0.1:8443",
+  "tls_domains": ["example.com", "yandex.ru", "ozon.ru"],
   "sni_passthrough": {
-    "example.com": "127.0.0.1:8443",
     "www.example.com": "127.0.0.1:8443"
   },
   "desync": {

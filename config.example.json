@@ -1,6 +1,6 @@
 {
   "listen_addr": "0.0.0.0:24444",
-  "public_host": "YOUR_VPS_PUBLIC_IP",
+  "public_host": "proxy.example.com",
   "public_port": 24444,
   "stats_addr": "127.0.0.1:9445",
   "state_file": "adaptive_state.json",

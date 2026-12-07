@@ -5,6 +5,7 @@ REPO="Tawreos228/vial-mt"
 INSTALL_DIR="/opt/vial-mt"
 PORT="${VIAL_PORT:-24444}"
 TLS_DOMAIN="${VIAL_TLS_DOMAIN:-yandex.ru}"
+PUBLIC_HOST_OVERRIDE="${VIAL_DOMAIN:-}"
 
 if [[ "${EUID}" -ne 0 ]]; then
   echo "Запустите скрипт от root (sudo bash install.sh)" >&2
@@ -46,16 +47,17 @@ rm -f "${TMP_TAR}"
 chmod +x "${INSTALL_DIR}/vial-mt"
 
 PUB_IP="$(curl -4 -fsSL --max-time 5 https://ifconfig.me || curl -4 -fsSL --max-time 5 https://api.ipify.org)"
+PUB_HOST="${PUBLIC_HOST_OVERRIDE:-${PUB_IP}}"
 NIC="$(ip route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}')"
 NIC="${NIC:-eth0}"
 
 if [[ ! -f "${INSTALL_DIR}/config.json" ]]; then
-  echo "[2/5] Генерация ${INSTALL_DIR}/config.json (IP=${PUB_IP}, iface=${NIC}, port=${PORT})..."
+  echo "[2/5] Генерация ${INSTALL_DIR}/config.json (host=${PUB_HOST}, iface=${NIC}, port=${PORT})..."
   SECRET="$("${INSTALL_DIR}/vial-mt" -gen-secret)"
   cat > "${INSTALL_DIR}/config.json" <<EOF
 {
   "listen_addr": "0.0.0.0:${PORT}",
-  "public_host": "${PUB_IP}",
+  "public_host": "${PUB_HOST}",
   "public_port": ${PORT},
   "stats_addr": "127.0.0.1:9445",
   "state_file": "adaptive_state.json",
