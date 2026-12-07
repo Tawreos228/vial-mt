@@ -48,7 +48,7 @@ cp config.example.json config.json
 ./vial-mt -gen-secret
 ```
 
-3. Укажите в `config.json` ваш `public_host`, нестандартный порт (например `24444`, **не используйте 443**, если на сервере живут сайты), интерфейс (`ip route get 1.1.1.1`) и секрет в `users`.
+3. Укажите в `config.json` ваш `public_host`, порт (например `24444`, либо `443` со встроенным `sni_passthrough` — см. ниже), интерфейс (`ip route get 1.1.1.1`) и секрет в `users`.
 
 4. Откройте порт и запустите сервис:
 
@@ -58,6 +58,32 @@ cp deploy/vial-mt.service /etc/systemd/system/vial-mt.service
 systemctl daemon-reload
 systemctl enable --now vial-mt
 ```
+
+## Работа на порту 443 вместе с обычными сайтами
+
+На мобильных операторах (особенно МегаФон) ТСПУ периодически режет входящие многопакетные `ClientHello` на высоких портах (`24444` и т.п.), при этом стандартный порт `443` не трогает. Ставить `vial-mt` *позади* `nginx stream` нельзя — тогда `nginx` сам отправляет в интернет обычный `ServerHello` без нашего L4-десинка, и ТСПУ его режет.
+
+Вместо этого `vial-mt` умеет сам стоять на `0.0.0.0:443` и прозрачно прокидывать трафик ваших сайтов в локальный `nginx`:
+
+```json
+{
+  "listen_addr": "0.0.0.0:443",
+  "public_port": 443,
+  "tls_domains": ["ubuntu.com", "dl.google.com", "yandex.ru"],
+  "sni_passthrough": {
+    "example.com": "127.0.0.1:8443",
+    "www.example.com": "127.0.0.1:8443"
+  },
+  "desync": {
+    "enabled": true,
+    "port": 443,
+    "selective_desync": true,
+    "syn_ack_mss": 0
+  }
+}
+```
+
+При `"selective_desync": true` и `"syn_ack_mss": 0` трафик ваших сайтов вообще не затрагивается `NFQUEUE` и идёт на полной скорости, а L4-десинк включается точечно только для клиентских сокетов, прошедших проверку HMAC MTProto.
 
 ## Управление пользователями без рестарта
 

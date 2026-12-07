@@ -17,6 +17,7 @@ import (
 )
 
 type TelemetryObserver interface {
+	OnAuthPreServerHello(clientAddr *net.TCPAddr)
 	OnHandshakeFailure(clientAddr *net.TCPAddr, reason string)
 	OnSessionEstablished(clientAddr *net.TCPAddr, rawConn *net.TCPConn)
 	OnSessionClosed(clientAddr *net.TCPAddr, rawConn *net.TCPConn, sentBytes, recvBytes int64, dur time.Duration)
@@ -43,17 +44,19 @@ type Server struct {
 	activeByUser  map[string]map[net.Conn]struct{}
 	geoms         map[string]*faketls.DomainGeometry
 	maskTargets   map[string]string
+	passthrough   map[string]string
 	primaryDomain string
 	domainsOrder  []string
 
-	activeConns     atomic.Int64
-	totalAccepted   atomic.Int64
-	totalAuthOK     atomic.Int64
-	totalMasked     atomic.Int64
-	totalHSTimeouts atomic.Int64
-	totalEarlyEOF   atomic.Int64
-	totalBytesUp    atomic.Int64
-	totalBytesDown  atomic.Int64
+	activeConns      atomic.Int64
+	totalAccepted    atomic.Int64
+	totalAuthOK      atomic.Int64
+	totalMasked      atomic.Int64
+	totalPassthrough atomic.Int64
+	totalHSTimeouts  atomic.Int64
+	totalEarlyEOF    atomic.Int64
+	totalBytesUp     atomic.Int64
+	totalBytesDown   atomic.Int64
 }
 
 func NewServer(cfg *config.Config, obs TelemetryObserver) (*Server, error) {
@@ -108,12 +111,13 @@ func NewServer(cfg *config.Config, obs TelemetryObserver) (*Server, error) {
 		activeByUser:  activeMap,
 		geoms:         geoms,
 		maskTargets:   maskTargets,
+		passthrough:   cfg.NormalizedPassthrough(),
 		primaryDomain: domains[0],
 		domainsOrder:  domains,
 	}, nil
 }
 
-// ReloadConfig hot-reloads users and tls_domains from disk on SIGHUP without restarting the listener.
+// ReloadConfig hot-reloads users, tls_domains, and sni_passthrough from disk on SIGHUP without restarting the listener.
 // Any user removed or rotated has their active TCP sessions immediately closed while unchanged users stay connected.
 func (s *Server) ReloadConfig(cfgPath string) (added, updated, removed, kicked int, links []config.LinkEntry, err error) {
 	newCfg, err := config.Load(cfgPath)
@@ -125,6 +129,7 @@ func (s *Server) ReloadConfig(cfgPath string) (added, updated, removed, kicked i
 		return 0, 0, 0, 0, nil, err
 	}
 	newDomains := newCfg.AllowedDomains()
+	newPassthrough := newCfg.NormalizedPassthrough()
 
 	// Pre-probe any newly added TLS domains outside the write lock
 	s.stateMu.RLock()
@@ -185,6 +190,7 @@ func (s *Server) ReloadConfig(cfgPath string) (added, updated, removed, kicked i
 	s.users = newUsers
 	s.geoms = nextGeoms
 	s.maskTargets = nextMaskTargets
+	s.passthrough = newPassthrough
 	s.primaryDomain = newDomains[0]
 	s.domainsOrder = newDomains
 	s.stateMu.Unlock()
@@ -196,7 +202,13 @@ func (s *Server) ReloadConfig(cfgPath string) (added, updated, removed, kicked i
 	return added, updated, removed, kicked, newCfg.AllProxyLinks(), nil
 }
 
-func (s *Server) snapshotAuthConfig() (users map[string][16]byte, geoms map[string]*faketls.DomainGeometry, maskTargets map[string]string, primaryDomain string) {
+func (s *Server) snapshotAuthConfig() (
+	users map[string][16]byte,
+	geoms map[string]*faketls.DomainGeometry,
+	maskTargets map[string]string,
+	passthrough map[string]string,
+	primaryDomain string,
+) {
 	s.stateMu.RLock()
 	defer s.stateMu.RUnlock()
 
@@ -212,7 +224,13 @@ func (s *Server) snapshotAuthConfig() (users map[string][16]byte, geoms map[stri
 	for k, v := range s.maskTargets {
 		maskTargets[k] = v
 	}
-	return users, geoms, maskTargets, s.primaryDomain
+	if len(s.passthrough) > 0 {
+		passthrough = make(map[string]string, len(s.passthrough))
+		for k, v := range s.passthrough {
+			passthrough[k] = v
+		}
+	}
+	return users, geoms, maskTargets, passthrough, s.primaryDomain
 }
 
 func (s *Server) registerUserSession(username string, expectedSec [16]byte, rawConn net.Conn) (*userMetrics, bool) {
@@ -279,6 +297,10 @@ func (s *Server) StatsHandler(w http.ResponseWriter, r *http.Request) {
 			"last_seen":          lastSeen,
 		}
 	}
+	passthroughRoutes := make(map[string]string, len(s.passthrough))
+	for k, v := range s.passthrough {
+		passthroughRoutes[k] = v
+	}
 	s.stateMu.RUnlock()
 
 	var rev bool
@@ -297,12 +319,14 @@ func (s *Server) StatsHandler(w http.ResponseWriter, r *http.Request) {
 		"total_accepted":     s.totalAccepted.Load(),
 		"total_auth_ok":      s.totalAuthOK.Load(),
 		"total_masked":       s.totalMasked.Load(),
+		"total_passthrough":  s.totalPassthrough.Load(),
 		"total_hs_timeouts":  s.totalHSTimeouts.Load(),
 		"total_early_eof":    s.totalEarlyEOF.Load(),
 		"bytes_up":           s.totalBytesUp.Load(),
 		"bytes_down":         s.totalBytesDown.Load(),
 		"tls_domain":         primaryDom,
 		"tls_domains":        domains,
+		"sni_passthrough":    passthroughRoutes,
 		"shadow_geometry": map[string]any{
 			"reversed_extensions": rev,
 			"approx_flight_bytes": encLen,
@@ -352,11 +376,20 @@ func (s *Server) handleConn(rawConn net.Conn) {
 		MaxJitterMillis:   s.cfg.Shaper.MaxJitterMillis,
 	}
 
-	users, geoms, maskTargets, primaryDom := s.snapshotAuthConfig()
+	users, geoms, maskTargets, passthrough, primaryDom := s.snapshotAuthConfig()
 
-	hsRes, err := faketls.AcceptOrMask(rawConn, geoms, users, s.replay, shaper)
+	hsRes, err := faketls.AcceptOrMask(rawConn, geoms, passthrough, users, s.replay, shaper, func() {
+		if s.observer != nil && clientAddr != nil {
+			s.observer.OnAuthPreServerHello(clientAddr)
+		}
+	})
 	if err != nil {
 		_ = rawConn.SetDeadline(time.Time{})
+		if hsRes != nil && hsRes.PassthroughTarget != "" {
+			s.totalPassthrough.Add(1)
+			faketls.PipeToMaskTarget(rawConn, hsRes.RawHello, hsRes.PassthroughTarget)
+			return
+		}
 		if hsRes != nil && len(hsRes.RawHello) > 0 {
 			target := maskTargets[primaryDom]
 			if t, ok := maskTargets[hsRes.SNI]; ok {
@@ -381,16 +414,23 @@ func (s *Server) handleConn(rawConn net.Conn) {
 
 		s.totalHSTimeouts.Add(1)
 		reason := "ccs_timeout"
+		dropWithRST := false
 		switch {
 		case errors.Is(err, faketls.ErrHelloIdleTimeout):
 			reason = "hello_idle_timeout"
+			dropWithRST = true
 		case errors.Is(err, faketls.ErrClientHelloPartialDrop):
 			reason = "client_hello_partial_drop"
+			dropWithRST = true
 		case errors.Is(err, faketls.ErrCCSTimeout):
 			reason = "ccs_timeout"
 		}
 		if s.observer != nil && clientAddr != nil {
 			s.observer.OnHandshakeFailure(clientAddr, reason)
+		}
+		if dropWithRST && tcpConn != nil {
+			// Immediately drop blackholed/scanner sockets via RST instead of piling up FIN-WAIT-1
+			_ = tcpConn.SetLinger(0)
 		}
 		_ = rawConn.Close()
 		return

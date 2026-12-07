@@ -26,6 +26,7 @@ const (
 
 var (
 	ErrNotFakeTLS             = errors.New("not a valid faketls client hello")
+	ErrSNIPassthrough         = errors.New("sni passthrough route")
 	ErrReplay                 = errors.New("replayed client random")
 	ErrBadTimestamp           = errors.New("client timestamp out of window")
 	ErrBadAuth                = errors.New("client hmac mismatch")
@@ -291,23 +292,37 @@ type ShaperOptions struct {
 }
 
 type HandshakeResult struct {
-	Username    string
-	Secret      [16]byte
-	SNI         string
-	RawHello    []byte
-	WrappedConn *Conn
+	Username          string
+	Secret            [16]byte
+	SNI               string
+	PassthroughTarget string
+	RawHello          []byte
+	WrappedConn       *Conn
 }
 
-// AcceptOrMask reads the initial TLS record. If it's a valid authenticated FakeTLS ClientHello
-// matching one of allowedDomains, it sends the ServerHello flight, consumes client's dummy
-// ChangeCipherSpec, and returns a TLS-record Conn.
-// Otherwise it returns RawHello (for active probe masking) or a classified handshake error.
+func defaultPassthroughTarget(passthrough map[string]string) string {
+	if len(passthrough) == 0 {
+		return ""
+	}
+	if t := passthrough["default"]; t != "" {
+		return t
+	}
+	return passthrough["*"]
+}
+
+// AcceptOrMask reads the initial TLS record.
+// - If SNI matches passthrough, returns ErrSNIPassthrough with RawHello and PassthroughTarget.
+// - If SNI matches allowedDomains and HMAC authenticates, invokes onAuthOK (enabling selective L4 desync),
+//   sends the ServerHello flight, consumes client's dummy ChangeCipherSpec, and returns a TLS-record Conn.
+// - Otherwise returns RawHello (for active probe masking or default passthrough) or a classified handshake error.
 func AcceptOrMask(
 	rawConn net.Conn,
 	allowedDomains map[string]*DomainGeometry,
+	passthrough map[string]string,
 	users map[string][16]byte,
 	replay *ReplayCache,
 	shaper ShaperOptions,
+	onAuthOK func(),
 ) (*HandshakeResult, error) {
 	var hdr [5]byte
 	nHdr, err := io.ReadFull(rawConn, hdr[:])
@@ -323,13 +338,20 @@ func AcceptOrMask(
 
 	// Check TLS Handshake record header (0x16 0x03 0x01..0x03)
 	if hdr[0] != 0x16 || hdr[1] != 0x03 || hdr[2] < 0x01 || hdr[2] > 0x03 {
-		return &HandshakeResult{RawHello: hdr[:]}, ErrNotFakeTLS
+		raw := append([]byte(nil), hdr[:]...)
+		if def := defaultPassthroughTarget(passthrough); def != "" {
+			return &HandshakeResult{RawHello: raw, PassthroughTarget: def}, ErrSNIPassthrough
+		}
+		return &HandshakeResult{RawHello: raw}, ErrNotFakeTLS
 	}
 	recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
-	if recLen < 80 || recLen > 4096 {
-		buf := make([]byte, 5+min(recLen, 4096))
+	if recLen < 40 || recLen > MaxTLSRecordPayload {
+		buf := make([]byte, 5+min(recLen, MaxTLSRecordPayload))
 		copy(buf, hdr[:])
-		n, _ := io.ReadAtLeast(rawConn, buf[5:], min(recLen, 4096))
+		n, _ := io.ReadAtLeast(rawConn, buf[5:], min(recLen, MaxTLSRecordPayload))
+		if def := defaultPassthroughTarget(passthrough); def != "" {
+			return &HandshakeResult{RawHello: buf[:5+n], PassthroughTarget: def}, ErrSNIPassthrough
+		}
 		return &HandshakeResult{RawHello: buf[:5+n]}, ErrNotFakeTLS
 	}
 
@@ -340,12 +362,30 @@ func AcceptOrMask(
 	}
 
 	sni, ok := extractSNI(hello)
-	if !ok {
+	normSNI := strings.ToLower(strings.TrimSpace(sni))
+
+	if ok && normSNI != "" {
+		if target, exists := passthrough[normSNI]; exists && target != "" {
+			return &HandshakeResult{
+				RawHello:          hello,
+				SNI:               normSNI,
+				PassthroughTarget: target,
+			}, ErrSNIPassthrough
+		}
+	}
+
+	if !ok || normSNI == "" {
+		if def := defaultPassthroughTarget(passthrough); def != "" {
+			return &HandshakeResult{RawHello: hello, PassthroughTarget: def}, ErrSNIPassthrough
+		}
 		return &HandshakeResult{RawHello: hello}, ErrNotFakeTLS
 	}
-	normSNI := strings.ToLower(strings.TrimSpace(sni))
+
 	geom, allowed := allowedDomains[normSNI]
 	if !allowed {
+		if def := defaultPassthroughTarget(passthrough); def != "" {
+			return &HandshakeResult{RawHello: hello, SNI: normSNI, PassthroughTarget: def}, ErrSNIPassthrough
+		}
 		return &HandshakeResult{RawHello: hello, SNI: normSNI}, ErrNotFakeTLS
 	}
 	if geom == nil {
@@ -397,6 +437,9 @@ func AcceptOrMask(
 	resp, err := buildServerHelloFlight(clientRandom[:], hello[44:76], cipherID, matchedSecret, geom)
 	if err != nil {
 		return nil, err
+	}
+	if onAuthOK != nil {
+		onAuthOK()
 	}
 	// Send the 127-byte ServerHello record as a distinct write first so TCP_NODELAY emits
 	// a clean single packet (never coalesced into a >1500B GSO super-packet for NFQUEUE),
@@ -554,7 +597,7 @@ func buildServerHelloFlight(clientRandom, sessionID []byte, cipherID byte, secre
 	return resp, nil
 }
 
-// PipeToMaskTarget transparently relays an unauthenticated/probe connection to the real domain.
+// PipeToMaskTarget transparently relays a passthrough or unauthenticated/probe TCP stream to maskTarget.
 func PipeToMaskTarget(clientConn net.Conn, initialBytes []byte, maskTarget string) {
 	defer clientConn.Close()
 	up, err := net.DialTimeout("tcp", maskTarget, 5*time.Second)
@@ -562,6 +605,12 @@ func PipeToMaskTarget(clientConn net.Conn, initialBytes []byte, maskTarget strin
 		return
 	}
 	defer up.Close()
+
+	if tc, ok := up.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(45 * time.Second)
+	}
 
 	if len(initialBytes) > 0 {
 		_ = up.SetWriteDeadline(time.Now().Add(5 * time.Second))
@@ -571,22 +620,25 @@ func PipeToMaskTarget(clientConn net.Conn, initialBytes []byte, maskTarget strin
 		_ = up.SetWriteDeadline(time.Time{})
 	}
 
-	done := make(chan struct{}, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
 	go func() {
+		defer wg.Done()
 		_, _ = io.Copy(up, clientConn)
 		if tc, ok := up.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
-		done <- struct{}{}
+		_ = up.SetReadDeadline(time.Now().Add(30 * time.Second))
 	}()
 	go func() {
+		defer wg.Done()
 		_, _ = io.Copy(clientConn, up)
 		if tc, ok := clientConn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
-		done <- struct{}{}
+		_ = clientConn.SetReadDeadline(time.Now().Add(30 * time.Second))
 	}()
-	<-done
+	wg.Wait()
 }
 
 // Conn wraps a net.Conn with TLS 1.3 ApplicationData (0x17 0x03 0x03) record framing & shaping.

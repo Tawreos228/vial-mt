@@ -574,8 +574,9 @@ function render(d) {
   document.getElementById("kDown").textContent = fmtBytes(st.bytes_down || 0);
   document.getElementById("kUp").textContent = "Up: " + fmtBytes(st.bytes_up || 0);
 
+  const ctrl = (st.adaptive && st.adaptive.controller) || {};
   document.getElementById("kTimeouts").textContent = st.total_hs_timeouts ?? 0;
-  document.getElementById("kMasked").textContent = `Masked: ${st.total_masked ?? 0} • Early EOF: ${st.total_early_eof ?? 0}`;
+  document.getElementById("kMasked").textContent = `Masked: ${st.total_masked ?? 0} • Passthrough: ${st.total_passthrough ?? 0} • InDrop: ${ctrl.ignored_inbound_drop ?? 0}`;
 
   document.getElementById("kDesync").textContent = l4.server_hellos_desync ?? 0;
   document.getElementById("kDecoys").textContent = `Decoys: ${l4.decoys_injected ?? 0} (PAWS ${l4.paws_decoys ?? 0}, ACK ${l4.badack_decoys ?? 0}) • SeqOvl: ${l4.seqovl_hellos ?? 0}`;
@@ -724,7 +725,7 @@ function render(d) {
 
 const REASON_RU = {
   "faketls_hs_timeout": { short: "таймаут TLS-рукопожатия", desc: "Клиент не завершил TLS-рукопожатие" },
-  "client_hello_partial_drop": { short: "обрыв ClientHello (ТСПУ)", desc: "Начало ClientHello пришло, но хвост порезан на пути к серверу" },
+  "client_hello_partial_drop": { short: "входящий срез ClientHello (волна ТСПУ)", desc: "Начало ClientHello пришло, но хвост порезан ТСПУ на входе (исходящая стратегия сохраняется без лишней ротации)" },
   "ccs_timeout": { short: "не дошёл ответ на ServerHello", desc: "Сервер отправил ServerHello, но клиент не подтвердил рукопожатие — автопилот меняет стратегию" },
   "hello_idle_timeout": { short: "пустой коннект (сканер)", desc: "Открыт TCP-сокет без отправки данных (игнорируется автопилотом)" },
   "client_early_eof": { short: "отмена запасного сокета", desc: "Клиент сам закрыл резервный сокет до начала TLS (игнорируется автопилотом)" },

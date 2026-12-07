@@ -25,6 +25,12 @@ type combinedObserver struct {
 	desyncEngine *desync.Engine
 }
 
+func (o *combinedObserver) OnAuthPreServerHello(clientAddr *net.TCPAddr) {
+	if o.desyncEngine != nil {
+		o.desyncEngine.EnableForPeer(clientAddr)
+	}
+}
+
 func (o *combinedObserver) SnapshotStats() any {
 	return map[string]any{
 		"controller": o.Controller.SnapshotStats(),

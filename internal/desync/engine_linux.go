@@ -38,24 +38,74 @@ type Engine struct {
 	outQueue *nfqueue.Nfqueue
 	cancel   context.CancelFunc
 
-	ipIDSeq          atomic.Uint32
-	synCaptured      atomic.Int64
-	shIntercepted    atomic.Int64
-	decoysInjected   atomic.Int64
-	pawsDecoys       atomic.Int64
-	badAckDecoys     atomic.Int64
-	seqOvlHellos     atomic.Int64
-	segmentsInjected atomic.Int64
+	peerMu       sync.Mutex
+	allowedPeers map[string]time.Time
+
+	ipIDSeq           atomic.Uint32
+	synCaptured       atomic.Int64
+	shIntercepted     atomic.Int64
+	selectiveBypassed atomic.Int64
+	decoysInjected    atomic.Int64
+	pawsDecoys        atomic.Int64
+	badAckDecoys      atomic.Int64
+	seqOvlHellos      atomic.Int64
+	segmentsInjected  atomic.Int64
 }
 
 func NewEngine(cfg config.DesyncConfig, ctrl *adaptive.Controller) *Engine {
 	e := &Engine{
-		cfg:   cfg,
-		ctrl:  ctrl,
-		rawFD: -1,
+		cfg:          cfg,
+		ctrl:         ctrl,
+		rawFD:        -1,
+		allowedPeers: make(map[string]time.Time),
 	}
 	e.ipIDSeq.Store(uint32(time.Now().UnixNano() & 0xffff))
 	return e
+}
+
+// EnableForPeer whitelists an authenticated FakeTLS client IP:port for ServerHello L4 desync.
+// Used when SelectiveDesync is active (e.g. sharing port 443 with real HTTPS websites via sni_passthrough).
+func (e *Engine) EnableForPeer(addr *net.TCPAddr) {
+	if !e.cfg.Enabled || addr == nil || addr.IP == nil {
+		return
+	}
+	ip4 := addr.IP.To4()
+	if ip4 == nil {
+		return
+	}
+	key := fmt.Sprintf("%s:%d", ip4.String(), addr.Port)
+	now := time.Now()
+	exp := now.Add(20 * time.Second)
+
+	e.peerMu.Lock()
+	if len(e.allowedPeers) > 256 {
+		for k, deadline := range e.allowedPeers {
+			if now.After(deadline) {
+				delete(e.allowedPeers, k)
+			}
+		}
+	}
+	e.allowedPeers[key] = exp
+	e.peerMu.Unlock()
+}
+
+func (e *Engine) isPeerAllowed(dstIP [4]byte, dstPort uint16) bool {
+	if !e.cfg.SelectiveDesync {
+		return true
+	}
+	key := fmt.Sprintf("%d.%d.%d.%d:%d", dstIP[0], dstIP[1], dstIP[2], dstIP[3], dstPort)
+	now := time.Now()
+	e.peerMu.Lock()
+	defer e.peerMu.Unlock()
+	exp, ok := e.allowedPeers[key]
+	if !ok {
+		return false
+	}
+	if now.After(exp) {
+		delete(e.allowedPeers, key)
+		return false
+	}
+	return true
 }
 
 func (e *Engine) Start(parentCtx context.Context) error {
@@ -124,8 +174,8 @@ func (e *Engine) Start(parentCtx context.Context) error {
 		return fmt.Errorf("install iptables rules: %w", err)
 	}
 
-	log.Printf("[desync] L4 NFQUEUE engine active on port %d (syn_q=%d, out_q=%d, mark=0x%x)",
-		e.cfg.Port, e.cfg.SynQueueNum, e.cfg.OutQueueNum, bypassMark)
+	log.Printf("[desync] L4 NFQUEUE engine active on port %d (syn_q=%d, out_q=%d, selective=%v, syn_ack_mss=%d, mark=0x%x)",
+		e.cfg.Port, e.cfg.SynQueueNum, e.cfg.OutQueueNum, e.cfg.SelectiveDesync, e.cfg.SynAckMSS, bypassMark)
 	return nil
 }
 
@@ -151,8 +201,11 @@ func (e *Engine) Close() {
 func (e *Engine) Stats() map[string]any {
 	return map[string]any{
 		"enabled":              e.cfg.Enabled,
+		"selective_desync":     e.cfg.SelectiveDesync,
+		"syn_ack_mss":          e.cfg.SynAckMSS,
 		"syn_captured":         e.synCaptured.Load(),
 		"server_hellos_desync": e.shIntercepted.Load(),
+		"selective_bypassed":   e.selectiveBypassed.Load(),
 		"decoys_injected":      e.decoysInjected.Load(),
 		"paws_decoys":          e.pawsDecoys.Load(),
 		"badack_decoys":        e.badAckDecoys.Load(),
@@ -191,6 +244,12 @@ func (e *Engine) onOutPacket(a nfqueue.Attribute) int {
 	rawCopy := append([]byte(nil), (*a.Payload)...)
 	pkt, err := ParseIPv4TCP(rawCopy)
 	if err != nil || !pkt.IsServerHello() {
+		_ = e.outQueue.SetVerdict(id, nfqueue.NfAccept)
+		return 0
+	}
+
+	if !e.isPeerAllowed(pkt.DstIP, pkt.DstPort) {
+		e.selectiveBypassed.Add(1)
 		_ = e.outQueue.SetVerdict(id, nfqueue.NfAccept)
 		return 0
 	}
@@ -366,17 +425,41 @@ func (e *Engine) iptablesSpecs() [][]string {
 	outQ := strconv.Itoa(int(e.cfg.OutQueueNum))
 	markHex := fmt.Sprintf("0x%x/0x%x", bypassMark, bypassMark)
 
-	return [][]string{
+	specs := [][]string{
 		{"raw", "OUTPUT", "-p", "tcp", "--sport", port, "-m", "mark", "--mark", markHex, "-j", "CT", "--notrack"},
+		{"mangle", "PREROUTING", "!", "-i", "lo", "-p", "tcp", "--dport", port, "--syn", "-j", "NFQUEUE", "--queue-num", synQ, "--queue-bypass"},
+	}
+	if e.cfg.SynAckMSS > 0 {
+		// Advertise small SYN-ACK MSS (default 88 on dedicated proxy ports) so client TCP stacks segment
+		// 1800B post-quantum MLKEM768 ClientHellos (server->client downloads still use client's full SYN MSS).
+		// Disabled (0) when sharing port 443 with real HTTPS sites via sni_passthrough.
+		mssStr := strconv.Itoa(e.cfg.SynAckMSS)
+		specs = append(specs, []string{
+			"mangle", "OUTPUT", "!", "-o", "lo", "-p", "tcp", "--sport", port, "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--set-mss", mssStr,
+		})
+	}
+	specs = append(specs, []string{
+		"mangle", "OUTPUT", "!", "-o", "lo", "-p", "tcp", "--sport", port, "-m", "mark", "!", "--mark", markHex, "-j", "NFQUEUE", "--queue-num", outQ, "--queue-bypass",
+	})
+	return specs
+}
+
+func (e *Engine) legacyIPTablesSpecs() [][]string {
+	port := strconv.Itoa(e.cfg.Port)
+	synQ := strconv.Itoa(int(e.cfg.SynQueueNum))
+	outQ := strconv.Itoa(int(e.cfg.OutQueueNum))
+	markHex := fmt.Sprintf("0x%x/0x%x", bypassMark, bypassMark)
+	return [][]string{
 		{"mangle", "PREROUTING", "-p", "tcp", "--dport", port, "--syn", "-j", "NFQUEUE", "--queue-num", synQ, "--queue-bypass"},
-		// Advertise SYN-ACK MSS=88 so client TCP stacks segment 1800B post-quantum MLKEM768 ClientHellos
-		// (while server->client downloads still use the client's full 1320..1460B SYN MSS!).
 		{"mangle", "OUTPUT", "-p", "tcp", "--sport", port, "--tcp-flags", "SYN,RST", "SYN", "-j", "TCPMSS", "--set-mss", "88"},
 		{"mangle", "OUTPUT", "-p", "tcp", "--sport", port, "-m", "mark", "!", "--mark", markHex, "-j", "NFQUEUE", "--queue-num", outQ, "--queue-bypass"},
 	}
 }
 
 func (e *Engine) installIPTablesRules() error {
+	// Always clear our own rules first so rule ordering (TCPMSS strictly BEFORE NFQUEUE in mangle OUTPUT,
+	// since NF_ACCEPT from NFQUEUE terminates the current mangle chain!) is guaranteed on every startup.
+	e.removeIPTablesRules()
 	for _, spec := range e.iptablesSpecs() {
 		tbl, chain, rest := spec[0], spec[1], spec[2:]
 		chk := append([]string{"-t", tbl, "-C", chain}, rest...)
@@ -396,6 +479,11 @@ func (e *Engine) removeIPTablesRules() {
 		return
 	}
 	for _, spec := range e.iptablesSpecs() {
+		tbl, chain, rest := spec[0], spec[1], spec[2:]
+		del := append([]string{"-t", tbl, "-D", chain}, rest...)
+		_ = exec.Command("iptables", del...).Run()
+	}
+	for _, spec := range e.legacyIPTablesSpecs() {
 		tbl, chain, rest := spec[0], spec[1], spec[2:]
 		del := append([]string{"-t", tbl, "-D", chain}, rest...)
 		_ = exec.Command("iptables", del...).Run()

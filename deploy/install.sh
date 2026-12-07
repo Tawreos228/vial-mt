@@ -4,7 +4,7 @@ set -euo pipefail
 REPO="Tawreos228/vial-mt"
 INSTALL_DIR="/opt/vial-mt"
 PORT="${VIAL_PORT:-24444}"
-TLS_DOMAIN="${VIAL_TLS_DOMAIN:-ubuntu.com}"
+TLS_DOMAIN="${VIAL_TLS_DOMAIN:-yandex.ru}"
 
 if [[ "${EUID}" -ne 0 ]]; then
   echo "Запустите скрипт от root (sudo bash install.sh)" >&2
@@ -62,6 +62,8 @@ if [[ ! -f "${INSTALL_DIR}/config.json" ]]; then
   "tls_domain": "${TLS_DOMAIN}",
   "tls_domains": [
     "${TLS_DOMAIN}",
+    "ozon.ru",
+    "ubuntu.com",
     "dl.google.com"
   ],
   "use_middle_proxy": true,

@@ -4,11 +4,14 @@
   "public_port": 24444,
   "stats_addr": "127.0.0.1:9445",
   "state_file": "adaptive_state.json",
-  "tls_domain": "ubuntu.com",
+  "tls_domain": "yandex.ru",
   "tls_domains": [
+    "yandex.ru",
+    "ozon.ru",
     "ubuntu.com",
     "dl.google.com"
   ],
+  "sni_passthrough": {},
   "use_middle_proxy": true,
   "direct_fallback": true,
   "proxy_secret_path": "/etc/mtproxy/proxy-secret",
@@ -24,7 +27,9 @@
     "syn_queue_num": 243,
     "out_queue_num": 244,
     "default_strategy": "S5_COMBO_STEALTH",
-    "adaptive": true
+    "adaptive": true,
+    "selective_desync": false,
+    "syn_ack_mss": 88
   },
   "shaper": {
     "enabled": true,

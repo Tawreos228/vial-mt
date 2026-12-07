@@ -74,6 +74,7 @@ type SubnetState struct {
 	ConsecFailures   int       `json:"consecutive_failures"`
 	TotalSuccesses   int64     `json:"total_successes"`
 	TotalFailures    int64     `json:"total_failures"`
+	InboundDrops     int64     `json:"inbound_drops,omitempty"`
 	Rotations        int64     `json:"rotations"`
 	LastRotatedAt    time.Time `json:"last_rotated_at,omitempty"`
 	UpdatedAt        time.Time `json:"updated_at"`
@@ -91,9 +92,11 @@ type Controller struct {
 	stateFile       string
 	subnets         map[string]*SubnetState
 	ttlByPeer       map[string]uint8 // ip:port -> observed SYN TTL
+	lastInboundLog  map[string]time.Time
 
 	ignoredEarlyEOF    atomic.Int64
 	ignoredIdleTimeout atomic.Int64
+	ignoredInboundDrop atomic.Int64
 	cooldownSkips      atomic.Int64
 }
 
@@ -112,6 +115,7 @@ func NewController(defaultStrat string, adaptiveEnabled bool, stateFile string) 
 		stateFile:       stateFile,
 		subnets:         make(map[string]*SubnetState),
 		ttlByPeer:       make(map[string]uint8),
+		lastInboundLog:  make(map[string]time.Time),
 	}
 	if stateFile != "" {
 		if loaded, err := c.LoadState(stateFile); err != nil {
@@ -241,6 +245,29 @@ func (c *Controller) OnHandshakeFailure(clientAddr *net.TCPAddr, reason string) 
 		// Silent 0-byte TCP connect (e.g. port scanner); ServerHello was never sent, do not rotate.
 		c.ignoredIdleTimeout.Add(1)
 		return
+	case "client_hello_partial_drop":
+		// Inbound ClientHello tail dropped by ISP/TSPU before ServerHello could ever be sent:
+		// rotating outbound ServerHello strategies is pointless here and would dislodge a proven strategy.
+		c.ignoredInboundDrop.Add(1)
+		key := subnetKey(clientAddr.IP)
+		now := time.Now()
+		c.mu.Lock()
+		st := c.getOrCreateLocked(key)
+		st.InboundDrops++
+		st.UpdatedAt = now
+		lastLog := c.lastInboundLog[key]
+		shouldLog := now.Sub(lastLog) >= 60*time.Second
+		if shouldLog {
+			c.lastInboundLog[key] = now
+		}
+		curStrat := st.CurrentStrategy
+		drops := st.InboundDrops
+		c.mu.Unlock()
+		if shouldLog {
+			log.Printf("[adaptive] subnet %s inbound ClientHello drop (inbound_drops=%d) — keeping outbound strategy %s",
+				key, drops, curStrat)
+		}
+		return
 	}
 	c.recordFailure(clientAddr.IP, reason)
 }
@@ -346,6 +373,7 @@ func (c *Controller) SnapshotStats() any {
 		"tracked_subnets":      len(list),
 		"ignored_early_eof":    c.ignoredEarlyEOF.Load(),
 		"ignored_idle_timeout": c.ignoredIdleTimeout.Load(),
+		"ignored_inbound_drop": c.ignoredInboundDrop.Load(),
 		"cooldown_skips":       c.cooldownSkips.Load(),
 		"subnets":              list,
 	}

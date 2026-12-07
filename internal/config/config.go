@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -18,7 +19,8 @@ type Config struct {
 	StateFile        string            `json:"state_file,omitempty"`
 	TLSDomain        string            `json:"tls_domain"`
 	TLSDomains       []string          `json:"tls_domains,omitempty"`
-	MaskTarget       string            `json:"mask_target,omitempty"` // optional override host:port for primary tls_domain
+	SNIPassthrough   map[string]string `json:"sni_passthrough,omitempty"` // sni (or "default") -> backend host:port
+	MaskTarget       string            `json:"mask_target,omitempty"`     // optional override host:port for primary tls_domain
 	UseMiddleProxy   bool              `json:"use_middle_proxy"`
 	DirectFallback   bool              `json:"direct_fallback"`
 	ProxySecretPath  string            `json:"proxy_secret_path"`
@@ -37,6 +39,8 @@ type DesyncConfig struct {
 	OutQueueNum     uint16 `json:"out_queue_num"`
 	DefaultStrategy string `json:"default_strategy"`
 	Adaptive        bool   `json:"adaptive"`
+	SelectiveDesync bool   `json:"selective_desync,omitempty"`
+	SynAckMSS       int    `json:"syn_ack_mss"`
 	StateFile       string `json:"state_file,omitempty"`
 }
 
@@ -68,6 +72,7 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
 	cfg := &Config{
 		ListenAddr:       "0.0.0.0:24444",
 		PublicPort:       24444,
@@ -87,6 +92,7 @@ func Load(path string) (*Config, error) {
 			OutQueueNum:     244,
 			DefaultStrategy: "S5_COMBO_STEALTH",
 			Adaptive:        true,
+			SynAckMSS:       88,
 		},
 		Shaper: ShaperConfig{
 			Enabled:           true,
@@ -136,6 +142,22 @@ func (c *Config) AllowedDomains() []string {
 	add(c.TLSDomain)
 	if len(out) == 0 {
 		out = []string{"ubuntu.com"}
+	}
+	return out
+}
+
+// NormalizedPassthrough returns a cleaned lowercase SNI -> backend host:port routing map.
+func (c *Config) NormalizedPassthrough() map[string]string {
+	if len(c.SNIPassthrough) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(c.SNIPassthrough))
+	for rawKey, rawTarget := range c.SNIPassthrough {
+		k := strings.ToLower(strings.TrimSpace(rawKey))
+		t := strings.TrimSpace(rawTarget)
+		if k != "" && t != "" {
+			out[k] = t
+		}
 	}
 	return out
 }
